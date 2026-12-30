@@ -36,6 +36,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var airPlayService: AirPlayServerService? = null
     private var isBound = false
     private var isSurfaceCreated = false
+    private var pinDialog: AlertDialog? = null
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -166,7 +167,6 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
         }
 
-        var pinDialog: AlertDialog? = null
         lifecycleScope.launch {
             airPlayService?.pinCode?.collectLatest { pin ->
                 runOnUiThread {
@@ -292,6 +292,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun getLocalIpAddress(): String {
         try {
             val interfaces = Collections.list(NetworkInterface.getNetworkInterfaces())
+                .filter { it.isUp && !it.isLoopback }
+                .sortedByDescending { it.name.startsWith("wlan") || it.name.startsWith("eth") }
             for (intf in interfaces) {
                 val addrs = Collections.list(intf.inetAddresses)
                 for (addr in addrs) {
@@ -300,13 +302,15 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     }
                 }
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             // fallback
         }
         return "192.168.1.xxx"
     }
 
     override fun onDestroy() {
+        pinDialog?.dismiss()
+        pinDialog = null
         if (isBound) {
             unbindService(serviceConnection)
             isBound = false

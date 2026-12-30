@@ -60,7 +60,18 @@ class RunningDotsView @JvmOverloads constructor(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        startDotAnimation()
+        if (visibility == View.VISIBLE && isShown) {
+            startDotAnimation()
+        }
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility == View.VISIBLE && isShown) {
+            startDotAnimation()
+        } else {
+            stopDotAnimation()
+        }
     }
 
     override fun onDetachedFromWindow() {

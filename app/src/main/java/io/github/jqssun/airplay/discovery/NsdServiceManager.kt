@@ -84,7 +84,11 @@ class NsdServiceManager(private val ctx: Context) {
 
     fun release() {
         unregisterAll()
-        multicastLock?.release()
+        multicastLock?.let {
+            try {
+                if (it.isHeld) it.release()
+            } catch (_: Exception) {}
+        }
         multicastLock = null
     }
 

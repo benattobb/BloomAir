@@ -6,14 +6,18 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.hardware.display.DisplayManager
 import android.media.AudioManager
 import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
+import android.view.Display
 import android.view.Surface
 import androidx.core.app.NotificationCompat
 import com.airplay.tv.media.H264Decoder
@@ -27,16 +31,25 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.net.NetworkInterface
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
 
 class AirPlayServerService : Service(), RaopCallbackHandler, LogListener {
 
     private val tag = "AirPlayServerService"
     private val binder = LocalBinder()
+    private val decoderLock = Any()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val volumeUpdatePending = AtomicBoolean(false)
+    @Volatile private var lastRequestedVolume: Float = Float.NaN
 
     private var nsdManager: NsdServiceManager? = null
-    private var nativeHandle: Long = 0L
-    private var videoDecoder: H264Decoder? = null
-    private var currentSurface: Surface? = null
+    @Volatile private var nativeHandle: Long = 0L
+    @Volatile private var videoDecoder: H264Decoder? = null
+    @Volatile private var currentSurface: Surface? = null
+    @Volatile private var lastVideoWidth: Int = 1920
+    @Volatile private var lastVideoHeight: Int = 1080
+    @Volatile private var displayFps: Int = 60
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -115,6 +128,16 @@ class AirPlayServerService : Service(), RaopCallbackHandler, LogListener {
         NativeBridge.nativeSetCodecs(nativeHandle, alac = true, aac = true)
         NativeBridge.nativeSetH265Enabled(nativeHandle, false)
 
+        // Match advertised AirPlay display capabilities to the TV panel instead of
+        // leaving the native library at its default 30 fps cap.
+        val (displayWidth, displayHeight, refreshFps) = queryTargetDisplayMode()
+        displayFps = refreshFps
+        lastVideoWidth = displayWidth
+        lastVideoHeight = displayHeight
+        NativeBridge.nativeSetDisplaySize(nativeHandle, displayWidth, displayHeight, refreshFps)
+        NativeBridge.nativeSetPlist(nativeHandle, "maxFPS", refreshFps)
+        Log.i(tag, "Configured AirPlay display target: ${displayWidth}x${displayHeight}@${refreshFps}Hz")
+
         // Configure and start native low-latency Oboe audio engine with 60ms jitter cushion
         NativeBridge.nativeServerAudioConfigure(
             nativeHandle,
@@ -147,14 +170,33 @@ class AirPlayServerService : Service(), RaopCallbackHandler, LogListener {
         nsdManager?.registerRaop(raopServiceName, port, raopTxt)
         nsdManager?.registerAirplay(deviceName, port, airplayTxt)
 
-        // A stopped receiver releases its codec. Recreate it when the activity still owns
-        // a valid surface and the receiver is started again without recreating the activity.
-        currentSurface?.takeIf { it.isValid }?.let { surface ->
-            videoDecoder = H264Decoder(surface).apply { initialize(1920, 1080) }
+        // Ensure the hardware decoder is pre-warmed if the Activity already owns a valid surface
+        // (for example, after Stop Receiver -> Start Receiver).
+        synchronized(decoderLock) {
+            ensureDecoderLocked()
         }
 
         _serverState.value = ServerState.LISTENING
         Log.i(tag, "BloomAir Service active for: $deviceName")
+    }
+
+    private fun queryTargetDisplayMode(): Triple<Int, Int, Int> {
+        return try {
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+            val mode = display?.mode
+            val rawW = mode?.physicalWidth ?: 1920
+            val rawH = mode?.physicalHeight ?: 1080
+            val rawFps = mode?.refreshRate?.roundToInt() ?: 60
+            // Keep H.264 mirroring within 1080p60 bounds for broad TV hardware decoder support.
+            val fps = rawFps.coerceIn(30, 60)
+            val width = if (rawW > 0) minOf(rawW, 1920) else 1920
+            val height = if (rawH > 0) minOf(rawH, 1080) else 1080
+            Triple(width, height, fps)
+        } catch (e: Exception) {
+            Log.w(tag, "Failed to query display mode, defaulting to 1920x1080@60: ${e.message}")
+            Triple(1920, 1080, 60)
+        }
     }
 
     private fun getHwAddr(): ByteArray {
@@ -181,21 +223,49 @@ class AirPlayServerService : Service(), RaopCallbackHandler, LogListener {
         bytes.joinToString("") { "%02X".format(it) }
 
     fun attachSurface(surface: Surface) {
-        // Release old decoder before creating new one (posts to codec thread internally)
-        val old = videoDecoder
-        videoDecoder = null
-        old?.release()
-
-        currentSurface = surface
-        videoDecoder = H264Decoder(surface).apply {
-            initialize(1920, 1080)
+        val old: H264Decoder?
+        synchronized(decoderLock) {
+            old = videoDecoder
+            videoDecoder = null
+            currentSurface = surface
+            // Pre-initialize the hardware decoder while idle (drain timer stays stopped
+            // until frames flow, so idle CPU is 0%) to avoid a ~2s OMX cold-start backlog
+            // when an Apple device connects.
+            if (surface.isValid) {
+                videoDecoder = H264Decoder(surface, displayFps).apply {
+                    initialize(lastVideoWidth, lastVideoHeight)
+                }
+            }
         }
+        old?.release()
     }
 
     fun detachSurface() {
-        val old = videoDecoder
-        videoDecoder = null
-        currentSurface = null
+        val old: H264Decoder?
+        synchronized(decoderLock) {
+            old = videoDecoder
+            videoDecoder = null
+            currentSurface = null
+        }
+        old?.release()
+    }
+
+    private fun ensureDecoderLocked(width: Int = lastVideoWidth, height: Int = lastVideoHeight): H264Decoder? {
+        val existing = videoDecoder
+        if (existing != null) return existing
+        val surface = currentSurface?.takeIf { it.isValid } ?: return null
+        return H264Decoder(surface, displayFps).also {
+            it.initialize(width, height)
+            videoDecoder = it
+        }
+    }
+
+    private fun releaseDecoder() {
+        val old: H264Decoder?
+        synchronized(decoderLock) {
+            old = videoDecoder
+            videoDecoder = null
+        }
         old?.release()
     }
 
@@ -205,16 +275,17 @@ class AirPlayServerService : Service(), RaopCallbackHandler, LogListener {
         nsdManager?.release()
         nsdManager = null
 
-        if (nativeHandle != 0L) {
-            NativeBridge.nativeServerAudioStop(nativeHandle)
-            NativeBridge.nativeStop(nativeHandle)
-            NativeBridge.nativeDestroy(nativeHandle)
-            nativeHandle = 0L
+        val handle = nativeHandle
+        nativeHandle = 0L
+        if (handle != 0L) {
+            NativeBridge.nativeServerAudioStop(handle)
+            NativeBridge.nativeStop(handle)
+            NativeBridge.nativeDestroy(handle)
         }
 
-        val decoder = videoDecoder
-        videoDecoder = null
-        decoder?.release()
+        releaseDecoder()
+        mainHandler.removeCallbacksAndMessages(null)
+        volumeUpdatePending.set(false)
 
         _serverState.value = ServerState.STOPPED
         _connectedDeviceName.value = null
@@ -229,14 +300,18 @@ class AirPlayServerService : Service(), RaopCallbackHandler, LogListener {
     // --- RaopCallbackHandler Callbacks ---
 
     override fun onVideoData(data: ByteArray, ntpTimeNs: Long, isH265: Boolean) {
-        videoDecoder?.decodeNalUnit(data, 0, data.size, ntpTimeNs / 1000, isH265)
+        val decoder = synchronized(decoderLock) {
+            ensureDecoderLocked()
+        }
+        decoder?.decodeNalUnit(data, 0, data.size, ntpTimeNs / 1000, isH265)
     }
 
     override fun onAudioFormat(ct: Int, spf: Int, usingScreen: Boolean) {
         Log.i(tag, "onAudioFormat: ct=$ct, spf=$spf, usingScreen=$usingScreen")
-        if (nativeHandle != 0L) {
-            NativeBridge.nativeServerAudioStart(nativeHandle)
-            NativeBridge.nativeServerAudioFormat(nativeHandle, ct, spf)
+        val handle = nativeHandle
+        if (handle != 0L) {
+            NativeBridge.nativeServerAudioStart(handle)
+            NativeBridge.nativeServerAudioFormat(handle, ct, spf)
         }
     }
 
@@ -244,19 +319,33 @@ class AirPlayServerService : Service(), RaopCallbackHandler, LogListener {
         Log.i(tag, "onVideoSize: src=${srcW}x${srcH} target=${w}x${h}")
         val width = if (w > 0) w.toInt() else 1920
         val height = if (h > 0) h.toInt() else 1080
-        currentSurface?.let { surface ->
-            videoDecoder?.initialize(width, height)
+        lastVideoWidth = width
+        lastVideoHeight = height
+        synchronized(decoderLock) {
+            val decoder = ensureDecoderLocked(width, height)
+            decoder?.initialize(width, height)
         }
     }
 
     override fun onVolumeChange(volume: Float) {
-        Log.d(tag, "onVolumeChange: $volume")
+        // Offload AudioManager binder IPC from the native audio thread and coalesce rapid updates.
+        lastRequestedVolume = volume
+        if (volumeUpdatePending.compareAndSet(false, true)) {
+            mainHandler.post {
+                volumeUpdatePending.set(false)
+                val vol = lastRequestedVolume
+                if (!vol.isNaN()) applySystemVolume(vol)
+            }
+        }
+    }
+
+    private fun applySystemVolume(volume: Float) {
         try {
             val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
             val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
             val linearVol = if (volume <= -144.0f) 0.0f
-                            else if (volume <= 0.0f && volume >= -30.0f) Math.pow(10.0, volume / 30.0).toFloat()
-                            else volume.coerceIn(0.0f, 1.0f)
+            else if (volume <= 0.0f && volume >= -30.0f) Math.pow(10.0, volume / 30.0).toFloat()
+            else volume.coerceIn(0.0f, 1.0f)
             val targetVol = (linearVol * maxVol).toInt().coerceIn(0, maxVol)
             audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
         } catch (e: Exception) {
@@ -275,6 +364,7 @@ class AirPlayServerService : Service(), RaopCallbackHandler, LogListener {
 
     override fun onConnectionInit() {
         Log.i(tag, "onConnectionInit - Apple device connected!")
+        acquireWakeLock()
         _serverState.value = ServerState.STREAMING
         _connectedDeviceName.value = "Apple Device"
         _pinCode.value = null
@@ -282,9 +372,13 @@ class AirPlayServerService : Service(), RaopCallbackHandler, LogListener {
 
     override fun onConnectionDestroy() {
         Log.i(tag, "onConnectionDestroy - Session ended")
-        if (nativeHandle != 0L) {
-            NativeBridge.nativeServerAudioStop(nativeHandle)
+        val handle = nativeHandle
+        if (handle != 0L) {
+            NativeBridge.nativeServerAudioStop(handle)
         }
+        // Keep the codec warm so reconnects avoid a ~2s OMX cold start; just stop draining.
+        videoDecoder?.stopDraining()
+        releaseWakeLock()
         _serverState.value = ServerState.LISTENING
         _connectedDeviceName.value = null
         _pinCode.value = null
@@ -292,9 +386,12 @@ class AirPlayServerService : Service(), RaopCallbackHandler, LogListener {
 
     override fun onConnectionReset(reason: Int) {
         Log.i(tag, "onConnectionReset: $reason")
-        if (nativeHandle != 0L) {
-            NativeBridge.nativeServerAudioStop(nativeHandle)
+        val handle = nativeHandle
+        if (handle != 0L) {
+            NativeBridge.nativeServerAudioStop(handle)
         }
+        videoDecoder?.stopDraining()
+        releaseWakeLock()
         _serverState.value = ServerState.LISTENING
         _connectedDeviceName.value = null
         _pinCode.value = null
@@ -312,6 +409,12 @@ class AirPlayServerService : Service(), RaopCallbackHandler, LogListener {
 
     override fun onMirrorRunning(running: Boolean) {
         Log.i(tag, "onMirrorRunning: $running")
+        if (running) {
+            acquireWakeLock()
+        } else {
+            videoDecoder?.stopDraining()
+            releaseWakeLock()
+        }
         _serverState.value = if (running) ServerState.STREAMING else ServerState.LISTENING
     }
 
@@ -341,14 +444,32 @@ class AirPlayServerService : Service(), RaopCallbackHandler, LogListener {
             .build()
     }
 
-    private fun acquirePowerAndWifiLocks() {
-        if (wakeLock == null) {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BloomAir:WakeLock").apply {
-                acquire(12 * 60 * 60 * 1000L)
+    private fun acquireWakeLock() {
+        synchronized(this) {
+            val existing = wakeLock
+            if (existing == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BloomAir:WakeLock").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            } else if (!existing.isHeld) {
+                existing.acquire()
             }
         }
+    }
 
+    private fun releaseWakeLock() {
+        synchronized(this) {
+            wakeLock?.let {
+                try {
+                    if (it.isHeld) it.release()
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun acquirePowerAndWifiLocks() {
         if (wifiLock == null) {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -358,18 +479,19 @@ class AirPlayServerService : Service(), RaopCallbackHandler, LogListener {
                 WifiManager.WIFI_MODE_FULL_HIGH_PERF
             }
             wifiLock = wm.createWifiLock(lockMode, "BloomAir:LowLatencyWifiLock").apply {
+                setReferenceCounted(false)
                 acquire()
             }
         }
     }
 
     private fun releasePowerAndWifiLocks() {
-        wakeLock?.let {
-            if (it.isHeld) it.release()
-            wakeLock = null
-        }
+        releaseWakeLock()
+        wakeLock = null
         wifiLock?.let {
-            if (it.isHeld) it.release()
+            try {
+                if (it.isHeld) it.release()
+            } catch (_: Exception) {}
             wifiLock = null
         }
     }
