@@ -16,9 +16,11 @@ An open-source Android TV application that lets you use the built-in Screen Mirr
 * **Ubuntu Font Family**: Modern, rounded typography optimized for 10-foot television readability.
 * **Low-Latency Pipeline**:
   * `TCP_NODELAY = true` (Disables Nagle packet buffering).
-  * Hardware `MediaCodec` decoding runs on its own thread and outputs directly to `SurfaceView`.
-  * Oboe requests Android's low-latency audio path, with a jitter cushion to reduce dropouts.
-  * A Wi-Fi performance lock is held while receiving. Actual latency depends on the TV, sender, and network.
+  * Advertises the TV's actual display resolution and refresh rate (up to `1080p60`) instead of a hardcoded 30 fps cap.
+  * Hardware `MediaCodec` decoding runs on its own thread with a pre-warmed decoder, pooled buffers, and direct `SurfaceView` output.
+  * Adaptive compressed-frame jitter pacing smooths periodic Wi-Fi/AWDL bursts before decoding while staying at 0 ms overhead on clean networks.
+  * Oboe requests Android's low-latency audio path, with a jitter cushion to reduce dropouts, and volume IPC runs off the native audio thread.
+  * A Wi-Fi low-latency lock is held while receiving and a partial wake lock stays active during streaming sessions. Actual latency depends on the TV, sender, and network.
 * **Custom App Icon & TV Banner**: High-density adaptive icons and TV banners featuring the frosted squircle and black layered flower motif.
 
 ---
